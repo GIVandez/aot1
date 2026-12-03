@@ -132,6 +132,7 @@ def calculate_probabilities(edge_counts):
     for (source, _), count in edge_counts.items():
         outgoing_counts[source] += count
 
+    # P(A -> B) = count(A -> B) / count(A -> *)
     return {
         edge: count / outgoing_counts[edge[0]]
         for edge, count in edge_counts.items()
