@@ -155,6 +155,8 @@ def load_training_data(paths: tuple[Path, ...]) -> tuple[list[str], list[str]]:
             if not text:
                 continue
 
+            # Используем общую метку Whole, если она задана; иначе собираем ее
+            # из аспектов Whole, которых в одном отзыве может быть несколько.
             category = next(
                 (
                     item
@@ -193,6 +195,8 @@ def _fit_classifier(texts: list[str], labels: list[str]) -> Pipeline:
         [
             (
                 "features",
+                # Словные, лемматизированные и символьные признаки дополняют друг
+                # друга: это помогает учитывать формы слов и незнакомые варианты.
                 FeatureUnion(
                     [
                         (
@@ -269,6 +273,8 @@ def score_rules(text: str) -> tuple[float, bool, bool, int]:
     clause_scores: list[float] = []
     cue_count = 0
 
+    # Сначала оцениваем каждую часть отдельно, затем усредняем: противоположные
+    # сигналы могут взаимно компенсироваться.
     for clause in CLAUSE_SPLIT_RE.split(text):
         words = [word.lower() for word in WORD_RE.findall(clause)]
         cue_weights: dict[tuple[str, int], float] = {}
@@ -279,12 +285,15 @@ def score_rules(text: str) -> tuple[float, bool, bool, int]:
             if not polarity:
                 continue
 
+            # Это локальная эвристика: проверяем отрицание и усилитель только
+            # среди трех слов перед оценочным словом.
             context = words[max(0, index - 3) : index]
             if any(item in NEGATIONS for item in context):
                 if not any(item in NEGATION_EXCEPTIONS for item in context):
                     polarity *= -1
 
             weight = 1.25 if any(item in INTENSIFIERS for item in context) else 1.0
+            # Повтор одного и того же сигнала в клаузе не увеличивает его вес.
             cue = (lemma, polarity)
             cue_weights[cue] = max(cue_weights.get(cue, 0.0), weight)
 
@@ -312,6 +321,8 @@ def classify_text(text: str, classifier: Pipeline) -> str:
     model_label = str(classes[probabilities.argmax()])
     rule_score, has_rule_evidence, has_contrast, cue_count = score_rules(text)
 
+    # Без словарных сигналов или при сбалансированных правилах решение
+    # остается за моделью, кроме явно слабой уверенности в контрастном тексте.
     if not has_rule_evidence:
         if text.rstrip().endswith("?") or probabilities.max() < 0.45:
             return "neutral"
@@ -322,6 +333,8 @@ def classify_text(text: str, classifier: Pipeline) -> str:
         return model_label
 
     rule_label = "positive" if rule_score > 0 else "negative"
+    # Для короткой фразы с одним сигналом отдаем приоритет словарному правилу,
+    # чтобы уменьшить зависимость от общего предсказания модели.
     short_unambiguous_text = (
         not has_contrast
         and cue_count == 1
