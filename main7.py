@@ -220,6 +220,7 @@ def _fit_classifier(texts: list[str], labels: list[str]) -> Pipeline:
                             ),
                         ),
                         (
+                            # Помогает при опечатках и эмоциональных суффиксах
                             "characters",
                             TfidfVectorizer(
                                 analyzer="char_wb",
@@ -264,19 +265,18 @@ def tokenize_lemmas(text: str) -> list[str]:
     return [lemmatize_word(word) for word in WORD_RE.findall(text)]
 
 
-def _lexicon_polarity(word: str) -> int:
-    return SENTIMENT_LEXICON.get(lemmatize_word(word), 0)
-
-
 def score_rules(text: str) -> tuple[float, bool, bool, int]:
-    """Возвращает нормированный балл, наличие оценок, контраст и число сигналов."""
+    """Оценивает тональность по словарю: возвращает средний балл, наличие оценок,
+    признак противительных союзов и общее число уникальных сигналов.
+    """
     clause_scores: list[float] = []
     cue_count = 0
 
-    # Сначала оцениваем каждую часть отдельно, затем усредняем: противоположные
-    # сигналы могут взаимно компенсироваться.
+    # Делим текст на части (по знакам препинания и союзам "но", "однако" и др.)
+    # и считаем оценку каждой части отдельно.
     for clause in CLAUSE_SPLIT_RE.split(text):
         words = [word.lower() for word in WORD_RE.findall(clause)]
+        # Словарь для уникальных сигналов вида (лемма, знак): максимальный_вес
         cue_weights: dict[tuple[str, int], float] = {}
 
         for index, word in enumerate(words):
@@ -285,18 +285,22 @@ def score_rules(text: str) -> tuple[float, bool, bool, int]:
             if not polarity:
                 continue
 
-            # Это локальная эвристика: проверяем отрицание и усилитель только
-            # среди трех слов перед оценочным словом.
+            # Проверяем до 3 слов перед оценочным словом.
+            # Переворачиваем знак при отрицании ("не хороший"), кроме конструкций-исключений ("не только хороший").
             context = words[max(0, index - 3) : index]
             if any(item in NEGATIONS for item in context):
                 if not any(item in NEGATION_EXCEPTIONS for item in context):
                     polarity *= -1
 
+            # Повышаем вес на 25%, если рядом есть усилитель ("очень", "крайне" и т.п.).
             weight = 1.25 if any(item in INTENSIFIERS for item in context) else 1.0
-            # Повтор одного и того же сигнала в клаузе не увеличивает его вес.
+
+            # Сохраняем сигнал по паре (слово, знак): повторы одного слова не суммируются
+            # "хороший" (+1) и "не хороший" (-1) учитываются как два разных сигнала.
             cue = (lemma, polarity)
             cue_weights[cue] = max(cue_weights.get(cue, 0.0), weight)
 
+        # Если в части предложения были оценки, считаем её средний балл (нормируем на число сигналов).
         if cue_weights:
             cue_count += len(cue_weights)
             clause_scores.append(
@@ -304,6 +308,7 @@ def score_rules(text: str) -> tuple[float, bool, bool, int]:
                 / len(cue_weights)
             )
 
+    # Возвращаем: (средний балл по всем частям, найдены ли оценки, есть ли контраст, число сигналов)
     if not clause_scores:
         return 0.0, False, bool(CONTRAST_RE.search(text)), 0
     return (
@@ -314,39 +319,53 @@ def score_rules(text: str) -> tuple[float, bool, bool, int]:
     )
 
 
+
 def classify_text(text: str, classifier: Pipeline) -> str:
-    """Сочетает вероятность классификатора с результатом словарных правил."""
+    """Объединяет предсказание ML-модели с оценкой по словарным правилам."""
     probabilities = classifier.predict_proba([text])[0]
     classes = classifier.classes_
     model_label = str(classes[probabilities.argmax()])
     rule_score, has_rule_evidence, has_contrast, cue_count = score_rules(text)
 
-    # Без словарных сигналов или при сбалансированных правилах решение
-    # остается за моделью, кроме явно слабой уверенности в контрастном тексте.
+    # 1. В тексте нет оценочных слов из словаря.
     if not has_rule_evidence:
+        # Обычные вопросы без эмоций и неуверенные прогнозы модели считаем нейтральными.
         if text.rstrip().endswith("?") or probabilities.max() < 0.45:
             return "neutral"
         return model_label
+
+    # 2. В тексте есть союз контраста ("но", "хотя"), а плюсы и минусы взаимно погасились.
     if has_contrast and abs(rule_score) < 0.05 and probabilities.max() < 0.4:
         return "neutral"
+
+    # 3. Оценочные слова есть, но их итоговый перевес слишком слабый — доверяем модели.
     if abs(rule_score) < 0.2:
         return model_label
 
+    # 4. Словарь дал четкий перевес.
     rule_label = "positive" if rule_score > 0 else "negative"
-    # Для короткой фразы с одним сигналом отдаем приоритет словарному правилу,
-    # чтобы уменьшить зависимость от общего предсказания модели.
+
+    # Короткая фраза (до 5 слов) без контраста и с одним оценочным словом.
     short_unambiguous_text = (
         not has_contrast
         and cue_count == 1
         and len(WORD_RE.findall(text)) <= 5
     )
+
+    # Отдаем победу правилам, если:
+    # - модель и правила согласны;
+    # - модель почти угадывает (вероятность < 0.4);
+    # - это короткая однозначная фраза, где TF-IDF не хватает контекста.
     if (
         model_label == rule_label
-        or probabilities.max() < 0.35
+        or probabilities.max() < 0.4
         or short_unambiguous_text
     ):
         return rule_label
+
+    # В сложных и длинных текстах при споре доверяем статистике ML-модели.
     return model_label
+
 
 
 def run_interactive(classifier: Pipeline) -> None:
@@ -374,6 +393,8 @@ def main() -> None:
     print(f"Обучено отзывов: {len(texts)}")
     print(f"Распределение меток: {dict(Counter(labels))}")
     run_interactive(classifier)
+
+
 
 
 if __name__ == "__main__":
