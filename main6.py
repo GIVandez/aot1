@@ -3,6 +3,7 @@ import os
 import re
 import sys
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 from urllib.error import URLError
 from urllib.request import Request, urlopen
@@ -91,6 +92,7 @@ def split_sentences(text):
     ]
 
 
+@lru_cache(maxsize=100_000)
 def get_part_of_speech(word, morph):
     """Возвращает русское название части речи для слова."""
     tag = morph.parse(word)[0].tag.POS
